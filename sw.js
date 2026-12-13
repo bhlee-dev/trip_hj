@@ -1,4 +1,4 @@
-const CACHE = 'trip-v3.6.0';
+const CACHE = 'trip-v3.6.1';
 
 self.addEventListener('install', e => {
   e.waitUntil(

@@ -77,7 +77,7 @@ balance_hj와 동일 패턴이며 **가계부 내보내기 시 balance 재인증
 - **구성(위→아래)**: ① 총 지출 큰 숫자(`#sc-sp`, 카운트업) — 위에 날짜·N박N일·N개국, 아래에 환전 합계·한국 사전결제 ② 메모 ③ 나라별 — 구간당 **한 줄**(오른쪽 원화 지출, 아래 현지지출·평균환율·환전), 한국 사전결제도 한 줄 ④ 카테고리 — **누적 막대 1줄 + 범례**(금액순, 0원 생략) ⑤ 내역 N — 날짜 머리 오른쪽에 **그날 합계** ⑥ 가계부로 내보내기(외곽선 버튼 — 여행당 1회 기능이라 낮춤).
 - **카테고리 회색 농도(`MONO_RANK`)는 카테고리가 아니라 금액 순위에 매긴다.** 색이 의미를 갖지 않게 하려는 것 — 카테고리별 고정 회색으로 바꾸면 사실상 색 코딩이 부활한다.
 - **내역 행에 통화 라벨을 붙이지 않는다**: 금액(`88 MYR`)에 이미 통화가 있다. 원화 결제 기록만 보조줄에 `· 원화 결제`.
-- **`renderDetailBody` 끝의 이벤트 연결이 기대하는 id를 유지할 것**: `sc-sp`, `detail-memo-btn`, `memo-body`/`memo-more`, `detail-filter-btn`, `export-btn`, `[data-edit-sp]`.
+- **`renderDetailBody` 끝의 이벤트 연결이 기대하는 id를 유지할 것**: `sc-sp`, `detail-memo-btn`, `memo-body`/`memo-more`, `detail-filter-btn`, `export-btn`. 내역 행 `[data-edit-sp]`은 렌더마다 거는 게 아니라 `#detail-body`에 한 번 건 **위임 핸들러**(`bindDetailRows`)가 처리한다 — 나중에 덧붙는 행 때문(아래 "상세 열기·닫기 성능" 절).
 - `.cpill`(카테고리 라벨)은 전역 중립 회색 — 기록 탭 목록도 같이 색이 빠졌다. 카테고리별 `.cpill-식비` 같은 색 규칙을 되살리지 말 것.
 - 상세 전용 토큰(`--hair`, `--mono-1..5`)은 `#detail-overlay`에 스코프되어 있다. `:root`의 `--blue` 등 색 토큰은 남아 있지만 상세에서는 쓰지 않는다.
 
@@ -129,6 +129,16 @@ trip의 모든 지출은 **공동지출**로 취급. 사용자 피드백: "여�
   - **close-before-open(balance/snowball 방식)을 쓰지 않는 이유**: trip엔 *수정 시트에서 사진 삭제 확인을 띄우고 → 삭제 후 수정 화면으로 복귀*하는 흐름이 있어, 여는 순간 기존 시트를 닫으면 편집 컨텍스트가 사라진다. 동적 z-index는 그 중첩 흐름을 보존하면서 가려짐만 제거한다.
   - **불변식**: 신규 시트는 반드시 `openSheet`/`closeSheet`를 거칠 것(직접 `classList.add('show')` 금지 — z-index 미부여로 가려짐). toast(z500)·pin(z9999)은 시트보다 위라 영향 없음(실사용 중첩은 최대 2단=350·351).
 - **뒤로가기 제스처(3중)**: ① 헤더 '뒤로' 버튼 ② 상세 화면 **왼쪽→오른쪽 스와이프**(`initDetailSwipeBack`: dx>90px·수평 우세 판정 후 closeDetail) ③ iOS 네이티브 엣지 스와이프(History API — `Nav`/navPush/navBack/popstate). 바텀시트는 **backdrop 탭** 또는 **아래로 스와이프**로 닫힘(각 오버레이에 `e.target===overlay` 핸들러 + initSheetGestures). 신규 시트 추가 시 backdrop 탭 핸들러도 함께 등록할 것.
+- **상세 닫기 전환 — '잔상'·'버벅임'의 원인과 불변식** (v3.6.1, 헤드리스 Chrome에서 프레임 단위 실측):
+  - **스와이프를 놓을 때 인라인 transform을 먼저 걷지 말 것.** 실제 닫기는 `history.back()` → `popstate`(비동기)에서 일어나므로, 그 사이 `.show`가 살아 있어 오버레이가 왼쪽(0)으로 되돌아가다 다시 오른쪽으로 꺾였다(실측 180→155→188px = '버벅임'). 지금은 `initDetailSwipeBack`이 손을 뗀 위치에서 인라인 전환으로 `translateX(100%)`까지 보내고, 닫힘이 끝난 뒤(`transitionend`+타이머)에만 인라인 값을 걷는다. `openDetail`도 인라인 값을 걷고 연다(닫히는 중에 다른 여행을 눌러도 정상).
+  - **`touchcancel`은 닫지 않고 제자리로만 되돌린다.** 시스템(iOS 가장자리 뒤로가기)이 터치를 가져간 것이라 닫기는 그쪽 `popstate`의 몫 — 여기서도 닫으면 history가 두 단계 빠진다.
+  - **`Nav.instant`: 앱 UI가 아닌 곳(OS·브라우저)에서 온 `popstate`는 애니메이션 없이 즉시 닫는다.** iOS 가장자리 스와이프는 OS가 전환을 다 보여준 뒤 `popstate`를 보내는데, 거기서 300ms 닫기를 또 돌리면 상세가 다시 나타나 오른쪽으로 빠져나갔다(= 오른쪽 잔상). 구분은 `navBack()`이 올리는 `Nav.uiPending` 카운터로 한다 — UI에서 닫을 땐 반드시 `navBack()`(또는 `closeDetail`/`closeSheet`)을 거칠 것, `history.back()` 직접 호출 금지. 시트도 같은 규칙(`closeSheet`의 `Nav.instant` 분기).
+  - **닫기 곡선 ≠ 열기 곡선.** CSS 전환은 '도착 상태'의 값을 쓰므로 `#detail-overlay`(닫힘) = `.26s cubic-bezier(.3,.4,.5,1)`, `.show`(열림) = `.3s cubic-bezier(.32,.72,0,1)`. 열기 곡선으로 닫으면 끝이 늘어져 오른쪽 16px 띠가 133ms 남는다(새 곡선 43ms). 한 줄로 합치지 말 것.
+  - `#detail-header`에 `backdrop-filter`를 다시 넣지 말 것: 헤더는 본문과 겹치지 않는 flex 항목이라 흐릴 대상이 단색 배경뿐(보이는 효과 0) — 미끄러지는 매 프레임 필터 합성 비용만 든다.
+- **상세 열기 성능 — 탭 후 '멈춘 듯한' 정지의 원인** (v3.6.1): 지출 130건 여행을 열면 탭 처리가 128~283ms(CPU×4) 메인 스레드를 막아, 그동안 화면이 멈췄다가 미끄러짐 없이 툭 나타났다(전환 시작 시각이 긴 작업 속에 찍혀 첫 프레임이 이미 90% 지점).
+  - 1순위 원인은 **숫자 포맷**: `n.toLocaleString('ko-KR',…)`이 호출마다 `Intl.NumberFormat`을 새로 만들어 `fmtKRW`+`fmtLocal`만 55ms. 지금은 `NF_KRW`/`NF_LOCAL` 캐시(결과 문자열 동일 — 명세상 같은 함수). **`toLocaleString`으로 되돌리지 말 것**, 새 포맷 함수도 포맷터를 모듈 상수로 만들 것.
+  - 2순위는 레이아웃: `openDetail`은 내역을 앞 `DETAIL_FIRST_ROWS`(20)건만 그리고 `#dt-tl-rest` 자리표시를 두었다가, 전환(300ms)이 끝난 뒤 `DETAIL_REST_DELAY`(340ms)에 나머지를 덧붙인다(`renderDetailBody(t,{firstRows})`가 덧붙이기 함수를 돌려줌). 그 사이 재렌더(저장·필터)나 닫힘이 있으면 덧붙이기는 버려진다(`_detailSeq`·`S.detailId` 확인). 저장·삭제·필터 후의 재렌더는 `opts` 없이 **한 번에 전부** 그린다(읽던 위치 보존). 나눠 그린 결과는 전체 렌더와 HTML까지 동일함을 확인했다.
+  - 결과(CPU×4): 130건 여행 탭 처리 128~283ms → 42~70ms, 미끄러져 들어오는 전환이 보인다.
 - **상세는 항상 맨 위에서 시작**: `openDetail`이 `#detail-body.scrollTop=0`을 한다. `renderDetailBody`의 `innerHTML` 교체만으로는 초기화되지 않아(새 내용도 충분히 길면 이전 스크롤 위치가 그대로 유효) 직전에 보던 여행의 위치가 남는다. **`renderDetailBody`가 아니라 `openDetail`에 둘 것** — 재렌더는 저장·삭제·필터 적용 후에도 불리므로, 거기서 초기화하면 읽던 자리를 잃는다. 오버레이가 아직 화면 밖(`translateX(100%)`)일 때 되돌리므로 튀어 보이지 않는다.
 - **상세 일자별 지출 필터·정렬**: '내역 N' 섹션 머리의 `정렬·필터` 텍스트 버튼(`#detail-filter-btn`, 적용 중이면 흰 점 + 흰 글자 `.dt-tbtn.on`)→`#detail-filter-overlay` 시트. 필터=카테고리(다중 선택), 정렬=최신순(기본)/오래된순/금액↑/금액↓. 상태는 `S.detailFilter={sort,cats}`(결제자 차원 없음 — 공동지출). `openDetail`마다 초기화. 금액 정렬은 날짜 그룹 해제(평면 목록), 날짜 정렬은 날짜 그룹 유지. 적용 시 `renderDetailBody` 재호출. 카테고리(누적 막대)는 필터 영향 없는 전체 개요. 날짜 머리의 그날 합계는 **화면에 보이는(필터된) 행의 합**이다.
 - **카테고리 칩은 텍스트만(이모지 없음)**: 기록·수정·필터 시트의 카테고리 칩(`sp-cat-chips`/`ed-cat-chips`/`df-cat-chips`)은 `식비·교통·숙박·관광·기타` 텍스트만. 5개 고정·고빈도 입력이라 드롭다운보다 칩(1탭·전체 보임)이 유리하다는 판단이며, 이모지는 시선 노이즈라 제거. 신규 칩에 이모지 추가 금지. (empty-state 아이콘 같은 장식용 이모지는 별개)

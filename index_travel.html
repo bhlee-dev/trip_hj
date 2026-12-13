@@ -251,9 +251,14 @@ input[type="date"].form-input{font-size:var(--text-body);-webkit-appearance:none
 .cpill{font-size:var(--text-micro);padding:2px 8px;border-radius:var(--radius-pill);font-weight:var(--fw-medium);background:rgba(255,255,255,0.06);color:var(--text-sub)}
 
 /* ── DETAIL OVERLAY */
-#detail-overlay{position:fixed;inset:0;background:var(--bg);z-index:200;display:flex;flex-direction:column;transform:translateX(100%);transition:transform .3s cubic-bezier(.32,.72,0,1)}
-#detail-overlay.show{transform:translateX(0)}
-#detail-header{height:calc(54px + env(safe-area-inset-top,0px));background:rgba(0,0,0,0.82);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-bottom:1px solid transparent;display:flex;align-items:center;padding:env(safe-area-inset-top,0px) 16px 0;flex-shrink:0;gap:12px}
+/* 전환 곡선은 '도착 상태'의 값이 쓰인다: 열기 = .show의 곡선(감속해 자리잡음), 닫기 = 기본 상태의 곡선.
+   닫기에 열기 곡선(.32,.72,0,1)을 쓰면 끝이 길게 늘어져 화면 오른쪽에 상세가 16px 띠로 133ms 남는다(실측 — '잔상').
+   (.3,.4,.5,1)은 같은 띠가 43ms. 스와이프 놓기도 같은 곡선을 인라인으로 쓴다(initDetailSwipeBack). */
+#detail-overlay{position:fixed;inset:0;background:var(--bg);z-index:200;display:flex;flex-direction:column;transform:translateX(100%);transition:transform .26s cubic-bezier(.3,.4,.5,1)}
+#detail-overlay.show{transform:translateX(0);transition:transform .3s cubic-bezier(.32,.72,0,1)}
+/* backdrop-filter 없음: 헤더는 본문 위에 겹치지 않는 flex 항목이라(본문은 헤더 아래에서 스크롤) 흐릴 대상이 오버레이 자신의 단색 배경뿐 —
+   보이는 효과는 0인데 오버레이가 미끄러지는 매 프레임 필터 합성 비용만 든다. */
+#detail-header{height:calc(54px + env(safe-area-inset-top,0px));background:rgba(0,0,0,0.82);border-bottom:1px solid transparent;display:flex;align-items:center;padding:env(safe-area-inset-top,0px) 16px 0;flex-shrink:0;gap:12px}
 #detail-close{background:none;border:none;color:var(--text);cursor:pointer;font-size:var(--text-body);font-weight:var(--fw-medium);font-family:inherit;-webkit-tap-highlight-color:transparent;display:flex;align-items:center;gap:5px;padding:8px 0;flex-shrink:0}
 #detail-edit{background:none;border:none;color:var(--text-sub);cursor:pointer;-webkit-tap-highlight-color:transparent;display:flex;align-items:center;justify-content:center;padding:8px;flex-shrink:0}
 #detail-close:active,#detail-edit:active{opacity:.55}
@@ -887,8 +892,13 @@ const S = {
 
 // ─── 유틸 ───
 const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-const fmtKRW   = n => Number(n||0).toLocaleString('ko-KR') + '원';
-const fmtLocal = (n, cur) => Number(n||0).toLocaleString('ko-KR',{minimumFractionDigits:0,maximumFractionDigits:2}) + (cur ? ' ' + cur : '');
+// 포맷터는 한 번만 만든다. n.toLocaleString('ko-KR',…)은 호출할 때마다 Intl.NumberFormat을 새로 만들어
+// 지출 130건 여행을 여는 데 이 두 함수만 55ms(CPU×4 실측, 탭 처리 95ms 중)였다. 결과 문자열은 동일
+// (명세상 toLocaleString = new Intl.NumberFormat(같은 인자).format). toLocaleString으로 되돌리지 말 것.
+const NF_KRW   = new Intl.NumberFormat('ko-KR');
+const NF_LOCAL = new Intl.NumberFormat('ko-KR',{minimumFractionDigits:0,maximumFractionDigits:2});
+const fmtKRW   = n => NF_KRW.format(Number(n||0)) + '원';
+const fmtLocal = (n, cur) => NF_LOCAL.format(Number(n||0)) + (cur ? ' ' + cur : '');
 const parseN   = s => parseFloat(String(s).replace(/[^0-9.]/g,'')) || 0;
 const todayStr = () => { const d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); };
 const fmtDateFull  = s => { if(!s) return ''; const d=new Date(s+'T00:00:00'); return (d.getMonth()+1)+'월 '+d.getDate()+'일 ('+DAY[d.getDay()]+')'; };
@@ -915,13 +925,19 @@ function toast(msg, dur=2400) {
 // ─── 앱 내 뒤로가기(iOS 가장자리 스와이프 = 브라우저 back) ───
 // 화면을 깊이 들어갈 때(상세·시트·비홈 탭)마다 history 항목을 쌓고,
 // 뒤로가기(popstate) 시 앱 밖으로 나가지 않고 한 단계만 닫는다.
-const Nav = { stack: [], popping: false };
+// instant: 이번 닫기를 애니메이션 없이 즉시 할지. popstate가 앱 UI가 아니라 브라우저/OS에서 왔을 때 true.
+//   iOS 가장자리 스와이프는 OS가 이미 화면 전환 애니메이션(스냅샷)을 끝낸 뒤에 popstate를 보낸다.
+//   여기서 우리 닫기 애니메이션(300ms)을 또 돌리면, OS 애니메이션이 끝난 화면 오른쪽에 상세가 다시 나타나
+//   미끄러져 나가는 '잔상'이 된다(실측: popstate 직후 상세 전체가 다시 보였다가 300ms에 걸쳐 빠져나감). 되돌리지 말 것.
+const Nav = { stack: [], popping: false, instant: false, uiPending: 0 };
 function navPush(entry) {
   Nav.stack.push(entry);
   history.pushState({ navDepth: Nav.stack.length }, '');
 }
 function navBack() {                          // UI(닫기 버튼·백드롭·스와이프)에서 호출
-  if (Nav.stack.length) history.back();       // → popstate가 실제 닫기를 수행
+  if (!Nav.stack.length) return;
+  Nav.uiPending++;                            // 이 back은 앱 UI가 불렀다 → popstate에서 애니메이션 유지
+  history.back();                             // → popstate가 실제 닫기를 수행
 }
 function navCloseTop(entry) {                 // popstate가 부른 실제 닫기 (history는 손대지 않음)
   if (entry.type === 'sheet')       closeSheet(entry.id);
@@ -931,9 +947,12 @@ function navCloseTop(entry) {                 // popstate가 부른 실제 닫�
 window.addEventListener('popstate', () => {
   const entry = Nav.stack.pop();
   if (!entry) return;                         // 스택이 비면 기본 동작(앱 루트 → 밖)
+  const fromUI = Nav.uiPending > 0;
+  if (fromUI) Nav.uiPending--;
   Nav.popping = true;
+  Nav.instant = !fromUI;                      // 브라우저/OS 뒤로가기 → 즉시 닫기
   try { navCloseTop(entry); }
-  finally { Nav.popping = false; }
+  finally { Nav.popping = false; Nav.instant = false; }
 });
 
 // ─── 시트 공통 (모션 + 스와이프 닫기) ───
@@ -956,12 +975,14 @@ function closeSheet(id) {
   if (!Nav.popping) { navBack(); return; }    // UI 호출 → history 통해 위임
   ov.classList.add('closing');
   if (id === 'memo-overlay') { flushMemo(); unbindMemoViewport(); }   // 미저장 메모 보존(닫힘 = 자동 저장)
-  setTimeout(()=>{
+  const finish = ()=>{
     ov.classList.remove('show','closing');
     ov.style.zIndex = '';                      // 동적 z-index 초기화(다음 열림 때 재계산)
     const box = ov.querySelector('.sheet-box');
     if (box) box.style.transform='';
-  }, 200);
+  };
+  if (Nav.instant) finish();                   // OS 뒤로가기: 이미 OS가 전환을 보여줬다 → 내리는 애니메이션 생략
+  else setTimeout(finish, 200);
 }
 function initSheetGestures() {
   document.querySelectorAll('.sheet-overlay').forEach(ov=>{
@@ -1711,31 +1732,53 @@ function renderHome() {
 // 탭바의 backdrop-filter까지 재합성시킨다. 그 리페인트가 카드 배경 사진 재디코드를 불러
 // "뒤로 나오면 전 카드가 한 번 깜빡"이는 원인이 됐다. 되돌리지 말 것.
 // (전환 중 탭바 노출이 문제가 되면 display가 아니라 visibility:hidden을 쓸 것 — 레이아웃 불변)
+// 여는 순간에는 내역을 앞 DETAIL_FIRST_ROWS건만 그리고, 나머지는 밀려 들어오는 전환(300ms)이 끝난 뒤 덧붙인다.
+// 실측(130건 여행, CPU×4): 내역 전체를 한 번에 레이아웃하면 85ms(innerHTML 파싱은 4.9ms) — 그게 끝나야 화면이
+// 움직이기 시작해 탭 후 '멈춘 듯한' 정지가 났다(다른 큰 몫은 숫자 포맷 — fmtKRW 위 주석).
+// 20건이면 어떤 여행이든 첫 화면과 빠른 스크롤 한 번은 충분히 덮는다.
+const DETAIL_FIRST_ROWS = 20, DETAIL_REST_DELAY = 340;
+let _detailSeq = 0;                          // renderDetailBody 호출 번호 — 늦게 도착한 '나머지 덧붙이기'를 무효화
 function openDetail(id) {
   const t = tripById(id); if(!t) return;
   S.detailId = id;
   S.detailFilter = { sort:'date_desc', cats:[] };
   document.getElementById('detail-title').textContent = t.title;
-  renderDetailBody(t);
+  const fillRest = renderDetailBody(t, { firstRows: DETAIL_FIRST_ROWS });
   // 항상 맨 위에서 시작한다. innerHTML 교체만으로는 초기화되지 않아(새 내용도 충분히 길면
   // 이전 스크롤 위치가 그대로 유효) 직전에 보던 여행의 위치가 남는다.
   // 오버레이가 아직 화면 밖(translateX(100%))일 때 되돌리므로 튀어 보이지 않는다.
   // renderDetailBody가 아니라 여기에 두는 게 핵심 — 저장·삭제 후 재렌더에서 맨 위로
   // 튀면 읽던 자리를 잃는다.
   document.getElementById('detail-body').scrollTop = 0;
-  document.getElementById('detail-overlay').classList.add('show');
+  const ov = document.getElementById('detail-overlay');
+  // 스와이프로 닫히던 중(인라인 transform이 남아 있음)에 다시 열면 인라인 값을 걷어야 .show가 먹는다.
+  // 걷는 순간 현재 위치에서 CSS 전환으로 자연스럽게 되돌아 들어온다.
+  ov.style.transition = ''; ov.style.transform = '';
+  ov.classList.add('show');
   navPush({ type: 'detail' });
+  if (fillRest) setTimeout(fillRest, DETAIL_REST_DELAY);
 }
 
 function closeDetail() {
   const ov = document.getElementById('detail-overlay');
   if (!ov.classList.contains('show')) return;
   if (!Nav.popping) { navBack(); return; }   // UI 호출 → history 통해 위임
-  ov.classList.remove('show');
+  if (Nav.instant) {
+    // OS 뒤로가기(iOS 가장자리 스와이프 등): OS가 이미 전환을 보여줬으니 애니메이션 없이 즉시 치운다.
+    ov.style.transition = 'none';
+    ov.classList.remove('show');
+    ov.style.transform = '';
+    getComputedStyle(ov).transform;            // 전환 없이 화면 밖 위치를 확정
+    ov.style.transition = '';
+  } else {
+    // 뒤로 버튼: CSS 닫기 전환(.26s). 스와이프 마무리 중이면 인라인 transform이 그대로 끝까지 데려간다.
+    ov.classList.remove('show');
+  }
   S.detailId = null;
 }
 
-function renderDetailBody(trip) {
+function renderDetailBody(trip, opts = {}) {
+  const seq = ++_detailSeq;
   const st   = tripStats(trip.id);
   const legs = st.perLeg;            // 해외 통화 구간만
   const hasKrw = st.krwKRW>0;        // 한국 사전 결제 존재 여부
@@ -1814,18 +1857,26 @@ function renderDetailBody(trip) {
       <div class="dt-row-r"><div class="dt-val">${isk?fmtKRW(e.amountKRW):fmtLocal(e.amountLocal,c)}</div>${isk?'':`<div class="dt-val2">${fmtKRW(e.amountKRW)}</div>`}</div>
     </div>`;
   };
-  let tl;
+  // 앞 firstRows건은 지금(head), 나머지는 나중(rest). 날짜 머리는 뒤따르는 첫 행과 같은 쪽에 붙는다.
+  const firstRows = opts.firstRows || Infinity;
+  const head = [], rest = [];
+  let nRows = 0;
+  const put = (html, isRow) => { (nRows < firstRows ? head : rest).push(html); if (isRow) nRows++; };
   if (flt.sort==='amt_desc' || flt.sort==='amt_asc') {
-    tl = fexps.map(rowHtml).join('');                  // 금액 정렬 → 날짜 구분 없이 평면 목록
+    fexps.forEach(e=>put(rowHtml(e), true));           // 금액 정렬 → 날짜 구분 없이 평면 목록
   } else {
     const byDate = {};
     fexps.forEach(e=>{ const d=e.date||''; (byDate[d] = byDate[d] || []).push(e); });
     const order = Object.keys(byDate).sort((a,b)=> flt.sort==='date_asc' ? a.localeCompare(b) : b.localeCompare(a));
-    tl = order.map(date=>{
-      const daySum = byDate[date].reduce((s,e)=>s+(e.amountKRW||0),0);
-      return `<div class="dt-day"><span>${esc(fmtDateFull(date))}</span><b>${fmtKRW(daySum)}</b></div>${byDate[date].map(rowHtml).join('')}`;
-    }).join('');
+    order.forEach(date=>{
+      const daySum = byDate[date].reduce((s,e)=>s+(e.amountKRW||0),0);   // 그날 전체 합(나눠 그려도 같은 값)
+      put(`<div class="dt-day"><span>${esc(fmtDateFull(date))}</span><b>${fmtKRW(daySum)}</b></div>`, false);
+      byDate[date].forEach(e=>put(rowHtml(e), true));
+    });
   }
+  let tl = head.join('');
+  const restHtml = rest.join('');
+  if (restHtml) tl += '<div id="dt-tl-rest"></div>';   // 나머지가 들어올 자리
   if (!tl) tl = '<div class="dt-empty">조건에 맞는 지출이 없어요.</div>';
   const tlSec = exps.length ? `
     <div class="dt-sec dt-tl">
@@ -1856,11 +1907,14 @@ function renderDetailBody(trip) {
       });
     } else mb.classList.remove('clamp');
   }
-  document.getElementById('detail-body').querySelectorAll('[data-edit-sp]').forEach(r=>{
-    const open=()=>openEdit('expense', r.dataset.editSp);
-    r.addEventListener('click', open);
-    r.addEventListener('keydown', e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); open(); } });
-  });
+  // 내역 행 탭 → 수정: #detail-body에 한 번 건 위임 핸들러가 처리한다(아래 '상세 오버레이' 초기화).
+  // 나중에 덧붙는 행도 따로 연결할 필요가 없다.
+  if (!restHtml) return null;
+  return () => {                                       // 나머지 내역 덧붙이기 (openDetail이 전환 후 호출)
+    if (seq !== _detailSeq || S.detailId !== trip.id) return;   // 그 사이 다시 그렸거나 닫혔으면 버린다
+    const ph = document.getElementById('dt-tl-rest');
+    if (ph) { ph.insertAdjacentHTML('beforebegin', restHtml); ph.remove(); }
+  };
 }
 
 // ─── 상세 일자별 내역 필터·정렬 시트 ───
@@ -2463,6 +2517,17 @@ document.getElementById('as-snowball').addEventListener('click',()=>{ window.loc
 // 상세 오버레이
 document.getElementById('detail-close').addEventListener('click', closeDetail);
 document.getElementById('detail-edit').addEventListener('click', ()=>{ if(S.detailId) openEdit('trip', S.detailId); });
+// 내역 행 탭 → 지출 수정. 행마다 리스너를 거는 대신 위임 1개 — 렌더마다 130개씩 다시 걸지 않고,
+// 열고 나서 덧붙는 행(openDetail의 나머지 내역)도 자동으로 처리된다.
+(function bindDetailRows(){
+  const body = document.getElementById('detail-body');
+  const rowOf = e => e.target.closest && e.target.closest('[data-edit-sp]');
+  body.addEventListener('click', e=>{ const r=rowOf(e); if(r) openEdit('expense', r.dataset.editSp); });
+  body.addEventListener('keydown', e=>{
+    if(e.key!=='Enter' && e.key!==' ') return;
+    const r=rowOf(e); if(r){ e.preventDefault(); openEdit('expense', r.dataset.editSp); }
+  });
+})();
 
 // 상세 화면: 왼쪽→오른쪽 스와이프로 뒤로가기 (iOS 네이티브 제스처 보완)
 (function initDetailSwipeBack(){
@@ -2486,15 +2551,31 @@ document.getElementById('detail-edit').addEventListener('click', ()=>{ if(S.deta
       ov.style.transform=`translateX(${Math.max(0,dx)}px)`;
     }
   }, {passive:true});
-  const end = e=>{
+  // 놓았을 때: 닫는다면 '손을 뗀 위치에서 그대로 오른쪽 끝까지' 인라인 전환으로 보낸다.
+  // 예전엔 인라인 값을 먼저 지우고 closeDetail()을 불렀는데, 실제 닫기는 history.back() → popstate(비동기)에서
+  // 일어나므로 그 사이 .show가 살아 있어 오버레이가 왼쪽(0)으로 되돌아가다가 다시 오른쪽으로 꺾였다
+  // (실측 180→155→188px). 그게 '버벅임'이었다. 인라인 transform은 닫힘이 끝난 뒤에만 걷는다.
+  const finishSwipe = ()=>{ if(!ov.classList.contains('show')){ ov.style.transition=''; ov.style.transform=''; } };
+  const end = (e, cancelled)=>{
     if(!dragging) return; dragging=false;
     if(!horiz) return;
     const dx=(e.changedTouches&&e.changedTouches[0]?e.changedTouches[0].clientX:startX)-startX;
-    ov.style.transition=''; ov.style.transform='';   // CSS 전환 복귀
-    if(dx>90) closeDetail();
+    // touchcancel = 시스템(iOS 가장자리 뒤로가기 등)이 터치를 가져감 → 닫기는 시스템 몫(popstate)이므로 되돌리기만 한다.
+    // 여기서도 닫으면 시스템 back과 우리 history.back()이 겹쳐 두 단계가 빠진다.
+    if(!cancelled && dx>90){
+      const W = ov.offsetWidth || innerWidth;
+      const ms = Math.round(Math.max(150, 260 * (W - dx) / W));   // 남은 거리만큼만 — 끝에 머무르지 않는 곡선
+      ov.style.transition = `transform ${ms}ms cubic-bezier(.3,.4,.5,1)`;
+      ov.style.transform = 'translateX(100%)';
+      ov.addEventListener('transitionend', finishSwipe, { once:true });
+      setTimeout(finishSwipe, ms + 120);           // transitionend가 안 오는 경우(백그라운드 전환 등) 대비
+      closeDetail();
+    } else {
+      ov.style.transition=''; ov.style.transform='';   // 제자리로(CSS 전환)
+    }
   };
-  ov.addEventListener('touchend', end);
-  ov.addEventListener('touchcancel', end);
+  ov.addEventListener('touchend', e=>end(e, false));
+  ov.addEventListener('touchcancel', e=>end(e, true));
 })();
 
 // 여행 선택
