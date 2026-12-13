@@ -2529,15 +2529,23 @@ document.getElementById('detail-edit').addEventListener('click', ()=>{ if(S.deta
   });
 })();
 
-// 상세 화면: 왼쪽→오른쪽 스와이프로 뒤로가기 (iOS 네이티브 제스처 보완)
+// 상세 화면: 왼쪽→오른쪽 스와이프로 뒤로가기 — 화면 가장자리에서 시작해도 iOS 제스처가 아니라 이 핸들러가 처리한다
 (function initDetailSwipeBack(){
   const ov = document.getElementById('detail-overlay');
-  let startX=0, startY=0, dragging=false, decided=false, horiz=false;
+  // iOS 가장자리 뒤로가기 제스처는 끝날 때 이전 화면 스냅샷을 덮어둔 채 잠시(<1초) 페이지 입력을 막는다 → 홈이 '얼어붙음'.
+  // 실기기(홈 화면 앱) 비교로 확정: 맨 가장자리 스와이프만 멈춤, 1~2cm 안쪽 스와이프(=이 핸들러)·'뒤로' 버튼은 멈춤 없음.
+  // 그래서 왼쪽 EDGE px 안에서 시작한 터치는 touchstart에서 preventDefault → iOS 제스처가 시작되지 않는다.
+  // preventDefault는 그 터치의 스크롤·기본 click도 막으므로, 움직임 없는 탭은 end()에서 click을 직접 보낸다.
+  // passive:false가 핵심 — passive로 바꾸면 preventDefault가 무시되어 멈춤이 재발한다.
+  const EDGE = 30;
+  let startX=0, startY=0, dragging=false, decided=false, horiz=false, edgeTarget=null;
   ov.addEventListener('touchstart', e=>{
+    edgeTarget = null;
     if(e.touches.length!==1){ dragging=false; return; }
     startX=e.touches[0].clientX; startY=e.touches[0].clientY;
     dragging=true; decided=false; horiz=false;
-  }, {passive:true});
+    if(startX <= EDGE && e.cancelable){ e.preventDefault(); edgeTarget = e.target; }
+  }, {passive:false});
   ov.addEventListener('touchmove', e=>{
     if(!dragging) return;
     const dx=e.touches[0].clientX-startX, dy=e.touches[0].clientY-startY;
@@ -2558,8 +2566,17 @@ document.getElementById('detail-edit').addEventListener('click', ()=>{ if(S.deta
   const finishSwipe = ()=>{ if(!ov.classList.contains('show')){ ov.style.transition=''; ov.style.transform=''; } };
   const end = (e, cancelled)=>{
     if(!dragging) return; dragging=false;
+    const p = e.changedTouches && e.changedTouches[0];
+    const dx=(p?p.clientX:startX)-startX, dy=(p?p.clientY:startY)-startY;
+    const tapEl = edgeTarget; edgeTarget = null;
+    if(tapEl && !cancelled && !horiz && Math.abs(dx)<10 && Math.abs(dy)<10){
+      // 가장자리에서 막은 탭('뒤로' 버튼 왼쪽 끝, 내역 행 등) → 기본 click 대신 직접 보낸다.
+      // el.click()이 아니라 dispatchEvent: 대상이 버튼 속 SVG일 수 있다(SVGElement엔 click()이 없음).
+      const el = tapEl.nodeType===1 ? tapEl : tapEl.parentElement;
+      el?.dispatchEvent(new MouseEvent('click', { bubbles:true, cancelable:true, view:window }));
+      return;
+    }
     if(!horiz) return;
-    const dx=(e.changedTouches&&e.changedTouches[0]?e.changedTouches[0].clientX:startX)-startX;
     // touchcancel = 시스템(iOS 가장자리 뒤로가기 등)이 터치를 가져감 → 닫기는 시스템 몫(popstate)이므로 되돌리기만 한다.
     // 여기서도 닫으면 시스템 back과 우리 history.back()이 겹쳐 두 단계가 빠진다.
     if(!cancelled && dx>90){
