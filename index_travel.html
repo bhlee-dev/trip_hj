@@ -7,7 +7,10 @@
 <meta http-equiv="Expires" content="0">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<!-- 상태바 = default(불투명): 웹 화면이 상태바 아래에서 시작한다. black-translucent로 되돌리지 말 것 —
+     iOS가 상태바 밑으로 '흐림+어둡게' 그라데이션을 상태바보다 ~33pt 더 길게 깔아 헤더 제목·톱니가 뿌옇게 번진다(실기기 캡처 실측).
+     iOS는 이 값을 홈 화면에 추가하는 시점에 저장하므로, 바꾼 뒤엔 아이콘을 지우고 다시 추가해야 반영된다. -->
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="여행">
 <meta name="theme-color" content="#000000">
 <link rel="manifest" href="manifest.json">
