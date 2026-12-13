@@ -1555,13 +1555,29 @@ function isTripRecent(t) {
   return new Date(end+'T00:00:00') >= cutoff;
 }
 
+// 기록·환전 탭의 기본 여행 = 오늘 진행 중인 여행 → 없으면 오늘과 날짜가 가장 가까운 여행
+// (다가올 여행, 또는 끝난 지 14일 이내인 여행 중에서).
+// '시작일이 가장 늦은 여행'을 고르면 안 된다: 미리 만들어 둔 다음 여행('27 상하이)이 지금 여행('26 시안)을
+// 가로챈다. 통화까지 같으면 폼이 정상으로 보여 기록이 엉뚱한 여행에 조용히 쌓인다(2026-12 실측). 되돌리지 말 것.
+function pickDefaultTrip() {
+  const today = todayStr();
+  const ms = s => new Date(s+'T00:00:00').getTime();
+  const dist = t => {
+    const s = t.startDate || t.endDate, e = t.endDate || t.startDate;
+    if (!s) return Infinity;                          // 날짜 없는 여행은 후순위
+    if (s <= today && today <= e) return 0;           // 진행 중
+    return s > today ? ms(s) - ms(today) : ms(today) - ms(e);
+  };
+  // sort는 안정 정렬 → 거리가 같으면 sortedTrips 순서(최신 우선) 유지
+  return sortedTrips().filter(isTripRecent).sort((a,b)=>dist(a)-dist(b))[0] || null;
+}
+
 // ─── 여행 선택 동기화 ───
 function syncTripSelects() {
   const opts = ['<option value="">— 여행을 선택해주세요 —</option>',
     ...sortedTrips().map(t=>`<option value="${esc(t.id)}">${esc(t.title)} (${tripLegs(t).map(l=>esc(l.currency)).join('·')})</option>`)
   ].join('');
-  const latest = sortedTrips()[0];                                  // 가장 최근 여행
-  const defaultTrip = (latest && isTripRecent(latest)) ? latest : null;  // 종료 후 한 달 지나면 기본 선택 안 함
+  const defaultTrip = pickDefaultTrip();   // 진행 중 > 가장 가까운 여행. 14일 넘게 지난 여행뿐이면 null
   ['ex-trip-sel','sp-trip-sel'].forEach(id=>{
     const el=document.getElementById(id);
     if(!el) return;
@@ -2420,6 +2436,7 @@ function showTab(tab) {
   const el=document.getElementById('tab-'+tab);
   if(el) el.classList.add('active');
   if(tab==='manage') renderManage();
+  if(tab==='exchange' || tab==='expense') refreshStaleDates();   // 앱을 켠 채 자정을 넘긴 경우
   // 뒤로가기: 홈=루트, 비홈 탭은 history 항목 1개만 유지
   if (!Nav.popping) {
     const hasTab = Nav.stack.some(e=>e.type==='tab');
@@ -2461,8 +2478,26 @@ function startApp() {
   document.getElementById('pin-overlay').classList.remove('show');
   document.getElementById('ex-date').value = todayStr();
   document.getElementById('sp-date').value = todayStr();
+  _autoDay = todayStr();
   loadAll();
 }
+
+// 날짜 칸의 자정 넘김 보정. iOS 홈 화면 앱은 백그라운드에서 며칠씩 살아 있어서, 밤을 넘겨 다시 열면
+// 날짜 칸이 어제로 남아 아침 첫 기록이 전날로 들어간다. 앱이 다시 보일 때·기록/환전 탭에 들어올 때
+// 날짜가 바뀌었으면 갱신한다. 자동으로 채운 값(_autoDay)과 다른 날짜 = 사용자가 고른 날짜이므로 건드리지 않는다.
+let _autoDay = '';
+function refreshStaleDates() {
+  const t = todayStr();
+  if (!_autoDay || _autoDay === t) return;
+  ['ex-date','sp-date'].forEach(id=>{
+    const el = document.getElementById(id);
+    if (el.value === _autoDay) el.value = t;
+  });
+  _autoDay = t;
+}
+document.addEventListener('visibilitychange', ()=>{
+  if (document.visibilityState === 'visible') refreshStaleDates();
+});
 
 // ─── 이벤트 연결 ───
 
