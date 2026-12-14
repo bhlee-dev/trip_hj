@@ -890,7 +890,6 @@ const S = {
   currentUserName: '',
   photoCache:      {},   // photoId → dataUrl 원본 (메모리 캐시)
   thumbCache:      {},   // photoId → 카드용 축소 dataUrl (makeCardThumb 참고)
-  thumbPending:    {},   // photoId → true (썸네일 생성 중 — 중복 생성 방지)
 };
 
 // ─── 유틸 ───
@@ -1236,12 +1235,14 @@ function fileToCompressedDataUrl(file, maxDim=1280, quality=0.5) {
 
 // 사진 문서는 생성·삭제만 있고 수정이 없다(불변) → IndexedDB 캐시를 먼저 읽어도 절대 낡지 않는다.
 // 캐시 우선이라 사진은 기기당 평생 1회만 내려받는다. getDoc 단독으로 되돌리면 매번 ~0.7MB 재다운로드.
-async function fetchPhoto(photoId) {
+// cacheOnly: 기기에 없으면 서버에 묻지 않고 null (카드 사진 대기열의 첫 바퀴 — runCardQueue 참고).
+async function fetchPhoto(photoId, { cacheOnly = false } = {}) {
   if (S.photoCache[photoId]) return S.photoCache[photoId];
   const ref = doc(db,'trip_photos',photoId);
   let snap = null;
   try { snap = await getDocFromCache(ref); } catch(e) { /* 캐시 미스 → 서버 조회 */ }
   if (!snap || !snap.exists()) {
+    if (cacheOnly) return null;
     try { snap = await getDoc(ref); } catch(e) { return null; }
   }
   if (!snap.exists()) return null;
@@ -1265,7 +1266,6 @@ async function deleteTripPhoto(tripId, photoId) {
   const t = tripById(tripId); if (t) t.photoIds = (t.photoIds||[]).filter(p=>p!==photoId);
   delete S.photoCache[photoId];
   delete S.thumbCache[photoId];
-  delete S.thumbPending[photoId];
 }
 
 // 여행 사진들 일괄 업로드 (리사이즈 후 Firestore 문서 1MiB 한도 내로 저장)
@@ -1330,76 +1330,122 @@ const seedIdx = (key, n) => {
 // 한 번 지나간다(= "전체 사진이 깜빡"). 축소본은 그 비용을 ~1/2.6로 줄여 원인을 없앤다.
 // 폭 1080 = 폰(앱 폭 최대 600 CSS px × DPR 3)에서 필요한 최대치. 3:1은 카드 비율(2.7~4.3:1) 중간값.
 const CARD_THUMB_W = 1080, CARD_THUMB_AR = 3;
+
+// 축소본 1장을 그린다. 그림이 실제로 그려지지 않았으면 null.
+// iOS는 drawImage를 오류 없이 건너뛸 때가 있다 — 그러면 투명한 캔버스가 JPEG로 인코딩되어 '완전히 검은 사진'이
+// 되고, 그게 카드에 칠해져 앱을 다시 켤 때까지 남았다. 2026-12-14 실기기 캡처의 검은 도쿄 카드가 이것이다:
+// 카드 픽셀이 위 7.7 · 중간 5.3 · 아래 8.3으로, 검은 그림 위에 카드 그라데이션(α .74→.42→.80)만 얹힌 값과 일치
+// (같은 날 같은 사진이 PC에선 정상). JPEG가 그려졌다면 캔버스 전체가 불투명(α=255)이므로 가운데 줄의 α로 판정한다.
+function drawCardThumb(img) {
+  const w = Math.min(CARD_THUMB_W, img.naturalWidth);
+  const h = Math.round(w / CARD_THUMB_AR);
+  if (!w || !h) return null;
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  try {
+    const ctx = cv.getContext('2d');
+    const s = Math.max(w / img.naturalWidth, h / img.naturalHeight);   // background-size:cover 와 동일
+    const dw = img.naturalWidth * s, dh = img.naturalHeight * s;
+    ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+    const row = ctx.getImageData(0, h >> 1, w, 1).data;
+    for (let x = Math.floor(w * .05); x < w * .95; x += 24) if (row[x * 4 + 3] !== 255) return null;
+    return cv.toDataURL('image/jpeg', 0.72);
+  } catch(e) { return null; }
+  finally { cv.width = cv.height = 0; }   // 캔버스 메모리를 GC를 기다리지 않고 바로 반납 (iOS는 캔버스 총량 한도가 있다)
+}
+
 function makeCardThumb(dataUrl) {
   return new Promise(res => {
     const img = new Image();
-    img.onload = () => {
-      try {
-        const w = Math.min(CARD_THUMB_W, img.naturalWidth);
-        const h = Math.round(w / CARD_THUMB_AR);
-        const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-        const s = Math.max(w / img.naturalWidth, h / img.naturalHeight);   // background-size:cover 와 동일
-        const dw = img.naturalWidth * s, dh = img.naturalHeight * s;
-        cv.getContext('2d').drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
-        res(cv.toDataURL('image/jpeg', 0.72));
-      } catch(e) { res(null); }
+    img.onload = async () => {
+      try { if (img.decode) await img.decode(); } catch(e) { /* 그려졌는지는 drawCardThumb가 판정 */ }
+      let thumb = drawCardThumb(img);
+      if (!thumb) { await new Promise(r => setTimeout(r, 300)); thumb = drawCardThumb(img); }   // 일시적 실패면 한 번 더
+      res(thumb);
     };
     img.onerror = () => res(null);
     img.src = dataUrl;
   });
 }
 
-// 원본으로 이미 칠해진 카드를 축소본으로 한 번 교체한다(사진당 세션 1회).
-// 교체 전 decode()로 축소본을 미리 디코드해 둔다 — 이게 decode()의 본래 용도이며,
-// 없으면 교체하는 그 순간 배경이 한 프레임 비어 우리가 고치려는 깜빡임을 되레 만든다.
-// 카드 엘리먼트는 붙잡지 않고 교체 직전에 다시 찾는다: 생성 중에 renderHome()이 돌면
-// (지출 저장 등) 붙잡아둔 카드는 innerHTML 교체로 이미 버려진 노드라 칠해도 화면에 안 보인다.
-function upgradeToThumb(pid, tripId, dataUrl) {
-  if (S.thumbCache[pid] || S.thumbPending[pid]) return;
-  S.thumbPending[pid] = true;
-  makeCardThumb(dataUrl).then(async thumb => {
-    delete S.thumbPending[pid];
-    if (!thumb) return;
-    S.thumbCache[pid] = thumb;
-    const im = new Image(); im.src = thumb;
-    try { if (im.decode) await im.decode(); } catch(e) { /* 디코드 실패해도 교체는 진행 */ }
-    const card = document.querySelector(`#home-list .trip-card[data-id="${tripId}"]`);
-    if (card) {
-      card.style.setProperty('--card-bg', `url("${thumb}")`);
-      card.classList.add('has-photo');
-    }
-  });
+function setCardPhoto(card, url) {
+  card.style.setProperty('--card-bg', `url("${url}")`);
+  card.classList.add('has-photo');
 }
 
-// 카드(홈)에 여행 사진을 배경으로 적용 (카드당 1장만 지연 로딩).
+// 카드 1장 마무리: 축소본을 만들어(못 만들면 원본 그대로) 미리 디코드한 뒤 칠한다.
+// decode()를 빼면, 원본이 이미 칠해진 카드에서 바꿔 끼우는 순간 배경이 한 프레임 비어 깜빡인다.
+// 카드는 붙잡지 않고 칠하기 직전에 다시 찾는다: 처리 중 renderHome()이 돌면(지출 저장 등)
+// 붙잡아둔 카드는 innerHTML 교체로 이미 버려진 노드라 칠해도 화면에 안 보인다.
+async function paintCardPhoto(tripId, pid, url) {
+  let src = S.thumbCache[pid];
+  if (!src) {
+    src = await makeCardThumb(url);
+    if (src) S.thumbCache[pid] = src;
+  }
+  src = src || url;
+  const im = new Image(); im.src = src;
+  try { if (im.decode) await im.decode(); } catch(e) { /* 디코드 실패해도 칠하기는 진행 */ }
+  const card = document.querySelector(`#home-list .trip-card[data-id="${tripId}"]`);
+  if (card) setCardPhoto(card, src);
+}
+
+// 카드 사진 대기열 — 화면 순서(위→아래)대로 한 장씩.
+// 여러 장을 한꺼번에 getDoc하면 Firestore가 한 묶음으로 돌려줘서 마지막 장까지 다 받아야 첫 장이 보였다
+// (실서버 실측: 병렬 10건은 전부 150ms에 동시 도착, 순차는 46ms부터 장당 ~55ms). 느린 망에선 그 묶음(10장 ≈2.4MB)을
+// 다 받는 몇 초 동안 사진이 한 장도 없다가, 도착하면 10장의 디코드·축소가 한꺼번에 몰려 화면이 버벅였다.
+// 첫 바퀴는 기기에 이미 있는 사진(IndexedDB)만, 둘째 바퀴에서 없는 사진을 서버에서 받는다 — 내려받는 사진 뒤에
+// 캐시된 사진이 줄 서지 않게. 다음 장 요청은 이번 장이 도착한 즉시 보내고(축소본 만드는 동안 망이 놀지 않게),
+// 동시에 날아가는 요청은 늘 1건이라 묶음 도착이 생기지 않는다. 재렌더가 오면(gen 변경) 새 목록으로 다시 돈다.
+const _cardQ = { list: [], gen: 0, running: false };
+function queueCardPhotos(list) {
+  _cardQ.list = list; _cardQ.gen++;
+  if (!_cardQ.running) runCardQueue();
+}
+async function runCardQueue() {
+  _cardQ.running = true;
+  try {
+    let gen;
+    do {
+      gen = _cardQ.gen;
+      for (const cacheOnly of [true, false]) {
+        const todo = _cardQ.list.filter(it => !it.done);
+        let next = todo.length ? fetchPhoto(todo[0].pid, { cacheOnly }) : null;
+        for (let k = 0; k < todo.length; k++) {
+          const url = await next;
+          if (_cardQ.gen !== gen) break;
+          next = k + 1 < todo.length ? fetchPhoto(todo[k + 1].pid, { cacheOnly }) : null;
+          if (!url) continue;   // 첫 바퀴: 둘째 바퀴로 / 둘째 바퀴: 오프라인 등 — 다음 renderHome이 다시 시도
+          todo[k].done = true;
+          await paintCardPhoto(todo[k].tripId, todo[k].pid, url);
+        }
+        if (_cardQ.gen !== gen) break;
+      }
+    } while (_cardQ.gen !== gen);
+  } finally { _cardQ.running = false; }
+}
+
+// 카드(홈)에 여행 사진을 배경으로 적용 (카드당 1장).
 // 랜덤이 아니라 '여행ID + 오늘 날짜' 시드의 결정론적 선택 — 하루 동안은 같은 사진, 자정이 지나면 바뀐다.
 // renderHome()이 모든 저장·삭제 뒤에 불리므로, Math.random()으로 되돌리면 지출 한 건 저장할 때마다
 // 모든 카드 사진이 다시 뽑히는 문제가 재발한다.
 function applyCardBackgrounds(listEl) {
   const day = todayStr();
-  S.trips.forEach(t=>{
-    const ids = t.photoIds || [];
+  const list = [];
+  listEl.querySelectorAll('.trip-card').forEach(card => {   // 화면 순서
+    const t = tripById(card.dataset.id);
+    const ids = (t && t.photoIds) || [];
     if (!ids.length) return;
     const pid = ids[seedIdx(`${t.id}|${day}`, ids.length)];
-    const card = listEl.querySelector(`.trip-card[data-id="${t.id}"]`);
-    if (!card) return;
-    const paint = url => {
-      card.style.setProperty('--card-bg', `url("${url}")`);
-      card.classList.add('has-photo');
-    };
     // 메모리 캐시에 있으면 동기로 칠한다 — renderHome()이 innerHTML을 갈아끼우므로
     // 프라미스를 거치면 재렌더마다 배경이 한 프레임 사라졌다 돌아온다.
     // 축소본이 이미 있으면 그것만 쓴다(가장 흔한 경로 — 원본은 아예 페인트되지 않는다).
     const thumb = S.thumbCache[pid];
-    if (thumb) { paint(thumb); return; }
+    if (thumb) { setCardPhoto(card, thumb); return; }
     const cached = S.photoCache[pid];
-    if (cached) { paint(cached); upgradeToThumb(pid, t.id, cached); return; }
-    fetchPhoto(pid).then(url=>{
-      if (!url || !card.isConnected) return;
-      paint(url);
-      upgradeToThumb(pid, t.id, url);
-    });
+    if (cached) setCardPhoto(card, cached);   // 방금 올린 사진 등 — 축소본은 대기열이 만든다
+    list.push({ tripId: t.id, pid });
   });
+  queueCardPhotos(list);
 }
 
 // ─── 스마트 동기화 (Firestore ↔ Google Sheets) ───
